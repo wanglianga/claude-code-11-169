@@ -1,0 +1,19 @@
+services:
+  aftersales:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: aftersales-exchange-drill:latest
+    container_name: aftersales-exchange-drill
+    ports:
+      - "8000:8000"
+    environment:
+      - AFTERSALES_DB=/app/data/aftersales.db
+      - FRONTEND_DIST=/app/static
+      - AFTERSALES_SECRET=please-change-this-secret-in-production
+    volumes:
+      - aftersales-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  aftersales-data:

@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""对正在运行的服务做端到端验证：静态 SPA、账号登录、全部演练剧本 API、
+以及一条真实 HTTP 角色协作流程（顾客补证申请→客服批准预留→交寄→到场→验收→补发→妥投）。
+
+用法：
+    cd backend
+    .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000   # 另开终端
+    .venv/bin/python scripts/verify_e2e.py
+"""
+import re
+import sys
+
+import httpx
+
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000"
+PW = "demo123"
+ACCOUNTS = {
+    "lin": "customer", "he": "customer", "cs01": "cs", "wh01": "warehouse",
+    "wh02": "warehouse", "fin01": "finance", "dp01": "dispatch", "admin": "admin",
+}
+failures: list[str] = []
+
+
+def check(name: str, ok: bool, detail=""):
+    print(f"[{'PASS' if ok else 'FAIL'}] {name} {detail if not ok else ''}")
+    if not ok:
+        failures.append(f"{name}: {detail}")
+
+
+def login(c: httpx.Client, username: str) -> str:
+    r = c.post(f"{BASE}/api/auth/login", json={"username": username, "password": PW})
+    assert r.status_code == 200, r.text
+    return r.json()["token"]
+
+
+def auth(token: str) -> dict:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def main() -> int:
+    with httpx.Client(timeout=60) as c:
+        # 1. 健康检查
+        r = c.get(f"{BASE}/api/health")
+        check("health", r.status_code == 200 and r.json()["ok"] is True, r.text)
+
+        # 2. 前端静态托管与 SPA 深链接回退
+        r = c.get(f"{BASE}/")
+        check("GET / 返回 SPA index.html", r.status_code == 200 and 'id="root"' in r.text, f"{r.status_code}")
+        m = re.search(r'src="(/assets/[^"]+\.js)"', r.text)
+        check("index.html 引用构建 JS", bool(m), r.text[:200])
+        if m:
+            rj = c.get(f"{BASE}{m.group(1)}")
+            check("构建资源 /assets/*.js 可访问", rj.status_code == 200 and len(rj.content) > 50000,
+                  f"{rj.status_code} len={len(rj.content)}")
+        r = c.get(f"{BASE}/drill")
+        check("深链接 /drill 回退 index.html", r.status_code == 200 and 'id="root"' in r.text, str(r.status_code))
+        r = c.get(f"{BASE}/cs")
+        check("深链接 /cs 回退 index.html", r.status_code == 200 and 'id="root"' in r.text, str(r.status_code))
+
+        # 3. 全部演示账号可登录且角色正确
+        for username, role in ACCOUNTS.items():
+            r = c.post(f"{BASE}/api/auth/login", json={"username": username, "password": PW})
+            ok = r.status_code == 200 and r.json()["user"]["role"] == role
+            check(f"账号 {username} 登录角色 {role}", ok, r.text[:200])
+        r = c.post(f"{BASE}/api/auth/login", json={"username": "lin", "password": "wrong"})
+        check("错误密码 401", r.status_code == 401, str(r.status_code))
+        r = c.get(f"{BASE}/api/rmas")
+        check("无令牌访问受保护 API 返回 401", r.status_code == 401, str(r.status_code))
+
+        admin = auth(login(c, "admin"))
+
+        # 4. 通过 HTTP 运行全部演练剧本
+        r = c.post(f"{BASE}/api/drill/run-all", headers=admin)
+        check("run-all 200", r.status_code == 200, r.text[:300])
+        summaries = r.json().get("summaries", [])
+        check("10 个剧本全部运行", len(summaries) == 10, f"n={len(summaries)}")
+        for s in summaries:
+            check(f"剧本通过 {s['key']} ({s['checks_passed']}/{s['checks_total']})", s["ok"], s.get("error") or "")
+
+        # 5. 经典五日样例最终状态（经 HTTP 再跑一次，验证响应序列化）
+        r = c.post(f"{BASE}/api/drill/run/canonical-five-days", headers=admin)
+        body = r.json()
+        f = body.get("final", {})
+        check("五日样例 A 完成补发", f.get("rma_A") == "COMPLETED", str(f))
+        check("五日样例 B 撤销", f.get("rma_B") == "CANCELLED", str(f))
+        check("五日样例 C/D 均交付", f.get("order_C") == "DELIVERED" and f.get("order_D") == "DELIVERED", str(f))
+        check("五日样例最终库存 1/0/1", f.get("inventory") == {"on_hand": 1, "reserved": 0, "quarantine": 1, "available": 1}, str(f.get("inventory")))
+
+        # 6. 真实 HTTP 角色协作：lin 对未知交付日期订单补证申请换货
+        lin = auth(login(c, "lin"))
+        cs = auth(login(c, "cs01"))
+        wh = auth(login(c, "wh01"))
+        dp = auth(login(c, "dp01"))
+
+        r = c.post(f"{BASE}/api/rmas", headers=lin, json={
+            "order_id": "O-SEED-004", "unit_ids": ["U-L-SEED-004-1"], "type": "EXCHANGE"})
+        check("未知交付日期无补证被 400 PROOF_REQUIRED",
+              r.status_code == 400 and r.json().get("code") == "PROOF_REQUIRED", r.text[:200])
+
+        r = c.post(f"{BASE}/api/rmas", headers=lin, json={
+            "order_id": "O-SEED-004", "unit_ids": ["U-L-SEED-004-1"], "type": "EXCHANGE",
+            "proof_text": "HTTP 验证补证：顺丰 SF-HTTP-004 于 2026-11-17 签收"})
+        check("带补证申请成功", r.status_code == 200, r.text[:300])
+        rid = r.json()["id"]
+        item_id = r.json()["items"][0]["id"]
+
+        r = c.post(f"{BASE}/api/rmas/{rid}/cs-decision", headers=lin, json={"decision": "APPROVE"})
+        check("顾客调用客服端点被 403", r.status_code == 403, str(r.status_code))
+
+        r = c.post(f"{BASE}/api/rmas/{rid}/cs-decision", headers=cs,
+                   json={"decision": "APPROVE", "note": "HTTP 验证：补证有效，同款规格"})
+        check("客服批准并预留", r.status_code == 200 and r.json()["reservations"][0]["status"] == "ACTIVE", r.text[:300])
+
+        r = c.post(f"{BASE}/api/rmas/{rid}/return-handover", headers=lin, json={"tracking_no": "RT-HTTP-004"})
+        check("顾客登记交寄", r.status_code == 200, r.text[:200])
+        sid = r.json()["id"]
+
+        r = c.post(f"{BASE}/api/sim/return-shipments/{sid}/arrive", headers=wh)
+        check("仓管登记到场", r.status_code == 200, r.text[:200])
+
+        r = c.post(f"{BASE}/api/rmas/{rid}/inspect", headers=wh,
+                   json={"results": [{"item_id": item_id, "result": "PASS", "note": "HTTP 验证合格"}]})
+        check("逐件验收合格 → REPLACEMENT_READY", r.status_code == 200 and r.json()["status"] == "REPLACEMENT_READY", r.text[:300])
+
+        r = c.post(f"{BASE}/api/rmas/{rid}/ship-replacement", headers=dp, json={"tracking_no": "SF-HTTP-OUT-004"})
+        check("补发岗真实发货", r.status_code == 200, r.text[:200])
+        out_sid = r.json()["id"]
+        r = c.post(f"{BASE}/api/sim/shipments/{out_sid}/deliver", headers=dp)
+        check("承运妥投", r.status_code == 200, r.text[:200])
+
+        r = c.get(f"{BASE}/api/rmas/{rid}", headers=lin)
+        check("换货单最终 COMPLETED 且预留 CONSUMED",
+              r.json()["status"] == "COMPLETED" and r.json()["reservations"][0]["status"] == "CONSUMED",
+              r.text[:300])
+
+        # 7. 对账
+        r = c.get(f"{BASE}/api/ops/reconcile", headers=admin)
+        rep = r.json()
+        check("全局对账通过", rep.get("ok") is True,
+              str([x for x in rep.get("checks", []) if not x["ok"]])[:500])
+
+    print("\n" + ("=" * 60))
+    if failures:
+        print(f"VERIFY_FAILED: {len(failures)} 项失败")
+        for f in failures:
+            print(" -", f)
+        return 1
+    print("VERIFY_OK: HTTP 端到端验证全部通过（静态托管/鉴权/10 剧本/角色流程/对账）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,12 @@
+**/node_modules/
+**/.venv/
+**/__pycache__/
+**/*.pyc
+frontend/dist/
+data/
+.git/
+*.db
+*.db-wal
+*.db-shm
+/tmp/
+.claude/
